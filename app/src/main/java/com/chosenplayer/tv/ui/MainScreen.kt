@@ -244,17 +244,36 @@ fun ChosenPlayerAppRoot(
             modifier = videoModifier
         )
 
-        if (showMiniPreview && pState.isBuffering) {
+        if (showMiniPreview) {
             val r = previewBounds!!
             Box(
                 modifier = with(density) {
                     Modifier
                         .absoluteOffset { IntOffset(r.left.roundToInt(), r.top.roundToInt()) }
                         .size(r.width.toDp(), r.height.toDp())
-                },
-                contentAlignment = Alignment.Center
+                        .clickable { vm.setFullscreen(true) }
+                }
             ) {
-                CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(28.dp))
+                if (pState.isBuffering) {
+                    CircularProgressIndicator(
+                        color = RoyalGold,
+                        modifier = Modifier.align(Alignment.Center).size(28.dp)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp)
+                        .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(8.dp))
+                        .padding(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Fullscreen,
+                        contentDescription = Loc.t("Watch Fullscreen", lang),
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
 
@@ -1671,9 +1690,126 @@ private fun LiveTvWorkspace(
             return@Column
         }
 
-        // PHONE & COMPACT TABLET: Horizontal scrollable Category Chips so categories are always 1 tap away!
+        // PHONE & COMPACT TABLET: Mini-Preview Card when a channel is playing + Horizontal Category Chips!
         if (isCompact) {
-            LaunchedEffect(Unit) { onPreviewBoundsChanged(null) }
+            val pStateCompact by vm.player.state.collectAsState()
+            val previewChannel = remember(state.previewingChannelKey, state.selectedChannel, activeServer.liveChannels) {
+                val key = state.previewingChannelKey
+                if (key == null) null
+                else activeServer.liveChannels.firstOrNull { it.uniqueKey == key } ?: state.selectedChannel
+            }
+            val showCompactMini = previewChannel != null && (pStateCompact.isPlaying || pStateCompact.isBuffering || state.previewingChannelKey != null)
+
+            LaunchedEffect(showCompactMini) {
+                if (!showCompactMini) onPreviewBoundsChanged(null)
+            }
+            DisposableEffect(Unit) {
+                onDispose { onPreviewBoundsChanged(null) }
+            }
+
+            if (showCompactMini && previewChannel != null) {
+                val miniEpg = remember(previewChannel.uniqueKey, state.epgRevision) {
+                    vm.epgEngine.resolve(activeServer.profile.epgOffsetMinutes, previewChannel)
+                }
+                val miniCheckMs = System.currentTimeMillis() - miniEpg.effectiveOffset(activeServer.profile.epgOffsetMinutes) * 60_000L
+                val miniProg = miniEpg.programs.firstOrNull { it.isLiveAt(miniCheckMs) }
+                val miniMaxH = (LocalConfiguration.current.screenHeightDp * 0.28f).coerceIn(145f, 220f).dp
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(NavyDeep)
+                        .border(1.5.dp, RoyalGold.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                ) {
+                    // Hardware ExoPlayerSurface renders directly into this exact 16:9 slot!
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = miniMaxH)
+                            .aspectRatio(16f / 9f)
+                            .background(Color.Black)
+                            .onGloballyPositioned { coords ->
+                                onPreviewBoundsChanged(coords.boundsInRoot())
+                            }
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(NavyPanel)
+                            .clickable { vm.setFullscreen(true) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "● LIVE",
+                            color = Color(0xFFFCA5A5),
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Black,
+                            modifier = Modifier
+                                .background(DangerRed.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = previewChannel.name,
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (miniProg != null) {
+                                Text(
+                                    text = "${timeFmt.format(Date(miniProg.startUtcMs))} · ${miniProg.title}",
+                                    color = TurqBright,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { vm.player.togglePlayPause() },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (pStateCompact.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = "Play/Pause",
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { vm.setFullscreen(true) },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Fullscreen,
+                                contentDescription = Loc.t("Watch Fullscreen", lang),
+                                tint = RoyalGoldLight,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                onPreviewBoundsChanged(null)
+                                vm.stopLivePreview()
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = Loc.t("Close", lang),
+                                tint = TextMuted,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             val visibleLiveCatsCompact = activeServer.liveCategories.filter { "${activeServer.profile.id}|${it.id}" !in state.hiddenCategories }
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),

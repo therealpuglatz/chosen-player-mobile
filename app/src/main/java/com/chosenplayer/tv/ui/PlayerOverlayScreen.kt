@@ -2,6 +2,7 @@ package com.chosenplayer.tv.ui
 
 import android.app.Activity
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.media.AudioManager
 import android.view.LayoutInflater
@@ -38,9 +39,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -114,17 +118,22 @@ fun FullscreenControlsOverlay(
     val context = LocalContext.current
     val activity = context as? Activity
     val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
+    val appLayoutDir = LocalLayoutDirection.current
+    val config = LocalConfiguration.current
+    val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     val pState by chosenPlayer.state.collectAsState()
     val progress by chosenPlayer.progress.collectAsState()
 
     var showControls by remember { mutableStateOf(true) }
+    var showRightChannels by remember { mutableStateOf(true) }
     var controlsNonce by remember { mutableIntStateOf(0) }
     var isLocked by remember { mutableStateOf(false) }
     var showUnlockButton by remember { mutableStateOf(false) }
     var showTracksDialog by remember { mutableStateOf(false) }
-    var showChannelDrawer by remember { mutableStateOf(false) }
     var showSleepPicker by remember { mutableStateOf(false) }
+
+    val rightListState = rememberLazyListState()
 
     var gestureLabel by remember { mutableStateOf("") }
     var gestureFraction by remember { mutableFloatStateOf(-1f) }
@@ -161,9 +170,19 @@ fun FullscreenControlsOverlay(
         }
     }
 
-    LaunchedEffect(showControls, controlsNonce, pState.isPlaying, isScrubbing, showChannelDrawer, showTracksDialog, showSleepPicker) {
-        if (showControls && pState.isPlaying && !isScrubbing && !showChannelDrawer && !showTracksDialog && !showSleepPicker) {
-            delay(4500L)
+    // Auto-hide HUD & Right Quick-Zap Panel after inactivity (never hides while user is scrolling channels or scrubbing!)
+    val isChannelListScrolling = rightListState.isScrollInProgress
+    LaunchedEffect(
+        showControls,
+        controlsNonce,
+        pState.isPlaying,
+        isScrubbing,
+        isChannelListScrolling,
+        showTracksDialog,
+        showSleepPicker
+    ) {
+        if (showControls && pState.isPlaying && !isScrubbing && !isChannelListScrolling && !showTracksDialog && !showSleepPicker) {
+            delay(if (pState.isLive && showRightChannels) 6000L else 4500L)
             showControls = false
         }
     }
@@ -208,8 +227,27 @@ fun FullscreenControlsOverlay(
     val curProg = liveEpg?.programs?.firstOrNull { it.isLiveAt(checkMs) }
     val nextProg = liveEpg?.programs?.firstOrNull { it.startUtcMs > checkMs }
 
+    val quickZapChannels = remember(
+        appState.activeServerId,
+        appState.selectedCategoryId,
+        appState.liveSearchQuery,
+        activeServer?.liveChannels
+    ) {
+        if (pState.isLive && activeServer != null) vm.getDisplayedLiveChannels() else emptyList()
+    }
+
+    // Auto-scroll right quick-zap channel list to currently playing channel when revealed
+    LaunchedEffect(showControls, showRightChannels, appState.selectedCategoryId, currentChannel?.uniqueKey) {
+        if (showControls && showRightChannels && quickZapChannels.isNotEmpty()) {
+            val idx = currentChannel?.let { c -> quickZapChannels.indexOfFirst { it.uniqueKey == c.uniqueKey } } ?: 0
+            if (idx >= 0) {
+                rightListState.scrollToItem((idx - 2).coerceAtLeast(0))
+            }
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
-        // 1. Fullscreen Touch Gesture Surface
+        // 1. Fullscreen Touch Gesture Surface (Tap -> Show HUD + Right Quick-Zap Channels | Double-Tap ±10s | Vertical Swipe Brightness/Volume)
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -219,11 +257,14 @@ fun FullscreenControlsOverlay(
                             if (isLocked) {
                                 showUnlockButton = !showUnlockButton
                                 controlsNonce++
-                            } else if (showChannelDrawer) {
-                                showChannelDrawer = false
                             } else {
-                                showControls = !showControls
-                                if (showControls) controlsNonce++
+                                if (!showControls) {
+                                    showControls = true
+                                    if (pState.isLive) showRightChannels = true
+                                    controlsNonce++
+                                } else {
+                                    showControls = false
+                                }
                             }
                         },
                         onDoubleTap = { offset ->
@@ -380,461 +421,492 @@ fun FullscreenControlsOverlay(
                         isLocked = false
                         showUnlockButton = false
                         showControls = true
+                        if (pState.isLive) showRightChannels = true
                         controlsNonce++
                     }
                 )
             }
         }
 
-        // 6. Full Touch HUD
+        // 6. Full Touch HUD + Instant Right-Side Quick-Zap Channels Panel (Physical Right Side in BOTH Hebrew & English!)
         AnimatedVisibility(
-            visible = showControls && !isLocked && !showChannelDrawer,
+            visible = showControls && !isLocked,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                // TOP BAR
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Black.copy(alpha = 0.85f), Color.Black.copy(alpha = 0.45f), Color.Transparent)
-                            )
-                        )
-                        .statusBarsPadding()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    IconButton(onClick = onExitFullscreen) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = Loc.t("Back", lang), tint = Color.White)
-                    }
+            val showRightPanelNow = pState.isLive && showRightChannels && activeServer != null
+            val rightPanelWidth = if (isLandscape) 268.dp else (config.screenWidthDp * 0.62f).coerceIn(200f, 275f).dp
 
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = if (pState.isLive) (currentChannel?.name ?: pState.title) else pState.title,
-                            color = Color.White,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (pState.isLive) {
-                                Text(
-                                    text = "● LIVE",
-                                    color = Color(0xFFFCA5A5),
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Black,
-                                    modifier = Modifier
-                                        .background(DangerRed.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
-                                        .padding(horizontal = 7.dp, vertical = 1.dp)
-                                )
-                            }
-                            val q = pState.quality
-                            if (q.resolutionBadge.isNotEmpty()) {
-                                Text(
-                                    text = q.resolutionBadge,
-                                    color = NavyDeep,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Black,
-                                    modifier = Modifier
-                                        .background(RoyalGold, RoundedCornerShape(4.dp))
-                                        .padding(horizontal = 5.dp, vertical = 1.dp)
-                                )
-                            }
-                            if (q.fpsBadge.isNotEmpty()) {
-                                Text(q.fpsBadge, color = TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                            }
-                            if (q.audioBadge.isNotEmpty()) {
-                                Text(q.audioBadge, color = TurqBright, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                            }
-                            if (appState.sleepTimerRemainingMin > 0) {
-                                Text("🌙 ${appState.sleepTimerRemainingMin}m", color = RoyalGoldLight, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                            }
-                            Text(clockText, color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-
-                    IconButton(onClick = { onToggleOrientation(); controlsNonce++ }) {
-                        Icon(Icons.Default.ScreenRotation, contentDescription = Loc.t("Rotate", lang), tint = Color.White)
-                    }
-                    IconButton(onClick = { vm.requestPipMode() }) {
-                        Icon(Icons.Default.PictureInPictureAlt, contentDescription = Loc.t("PiP", lang), tint = Color.White)
-                    }
-                    IconButton(onClick = { isLocked = true; showControls = false; showUnlockButton = true }) {
-                        Icon(Icons.Default.Lock, contentDescription = Loc.t("Lock", lang), tint = Color.White)
-                    }
-                }
-
-                // CENTER TRANSPORT BUTTONS
-                Row(
-                    modifier = Modifier.align(Alignment.Center),
-                    horizontalArrangement = Arrangement.spacedBy(26.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (pState.isLive) {
-                        PlayerCircleButton(
-                            icon = Icons.Default.SkipPrevious,
-                            desc = "Prev",
-                            sizeDp = 50,
-                            onClick = { onZapChannel(-1); controlsNonce++ }
-                        )
-                    } else {
-                        PlayerCircleButton(
-                            icon = Icons.Default.Replay10,
-                            desc = "-10s",
-                            sizeDp = 50,
-                            onClick = { chosenPlayer.seekBy(-10_000L); controlsNonce++ }
-                        )
-                    }
-
-                    PlayerCircleButton(
-                        icon = if (pState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        desc = "Play/Pause",
-                        sizeDp = 66,
-                        accent = true,
-                        onClick = { chosenPlayer.togglePlayPause(); controlsNonce++ }
-                    )
-
-                    if (pState.isLive) {
-                        PlayerCircleButton(
-                            icon = Icons.Default.SkipNext,
-                            desc = "Next",
-                            sizeDp = 50,
-                            onClick = { onZapChannel(1); controlsNonce++ }
-                        )
-                    } else {
-                        PlayerCircleButton(
-                            icon = Icons.Default.Forward10,
-                            desc = "+10s",
-                            sizeDp = 50,
-                            onClick = { chosenPlayer.seekBy(10_000L); controlsNonce++ }
-                        )
-                    }
-                }
-
-                // BOTTOM BAR
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f), Color.Black.copy(alpha = 0.92f))
-                            )
-                        )
-                        .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (pState.isLive) {
-                        if (curProg != null) {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Row(modifier = Modifier.fillMaxSize()) {
+                    // LEFT PANE: Main Player Controls (Top Bar + Center Transport + Bottom Bar)
+                    CompositionLocalProvider(LocalLayoutDirection provides appLayoutDir) {
+                        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                            // TOP BAR
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .fillMaxWidth()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            listOf(Color.Black.copy(alpha = 0.85f), Color.Black.copy(alpha = 0.45f), Color.Transparent)
+                                        )
+                                    )
+                                    .statusBarsPadding()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                IconButton(onClick = onExitFullscreen) {
+                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = Loc.t("Back", lang), tint = Color.White)
+                                }
+
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = if (pState.isLive) (currentChannel?.name ?: pState.title) else pState.title,
+                                        color = Color.White,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (pState.isLive) {
+                                            Text(
+                                                text = "● LIVE",
+                                                color = Color(0xFFFCA5A5),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Black,
+                                                modifier = Modifier
+                                                    .background(DangerRed.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                        val q = pState.quality
+                                        if (q.resolutionBadge.isNotEmpty()) {
+                                            Text(
+                                                text = q.resolutionBadge,
+                                                color = NavyDeep,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Black,
+                                                modifier = Modifier
+                                                    .background(RoyalGold, RoundedCornerShape(4.dp))
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                        if (q.fpsBadge.isNotEmpty()) {
+                                            Text(q.fpsBadge, color = TextSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                        if (appState.sleepTimerRemainingMin > 0) {
+                                            Text("🌙 ${appState.sleepTimerRemainingMin}m", color = RoyalGoldLight, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                        Text(clockText, color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+
+                                IconButton(onClick = { onToggleOrientation(); controlsNonce++ }) {
+                                    Icon(Icons.Default.ScreenRotation, contentDescription = Loc.t("Rotate", lang), tint = Color.White)
+                                }
+                                IconButton(onClick = { vm.requestPipMode() }) {
+                                    Icon(Icons.Default.PictureInPictureAlt, contentDescription = Loc.t("PiP", lang), tint = Color.White)
+                                }
+                                IconButton(onClick = { isLocked = true; showControls = false; showUnlockButton = true }) {
+                                    Icon(Icons.Default.Lock, contentDescription = Loc.t("Lock", lang), tint = Color.White)
+                                }
+                            }
+
+                            // CENTER TRANSPORT BUTTONS
+                            Row(
+                                modifier = Modifier.align(Alignment.Center),
+                                horizontalArrangement = Arrangement.spacedBy(if (showRightPanelNow && !isLandscape) 12.dp else 24.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "${timeFmt.format(Date(curProg.startUtcMs))}–${timeFmt.format(Date(curProg.endUtcMs))}  ·  ${curProg.title}",
-                                    color = TurqBright,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = "${curProg.remainingMinutesAt(checkMs)} ${Loc.t("min left", lang)}",
-                                    color = RoyalGoldLight,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            LinearProgressIndicator(
-                                progress = { curProg.progressAt(checkMs) },
-                                color = RoyalGold,
-                                trackColor = Color.White.copy(alpha = 0.22f),
-                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(3.dp))
-                            )
-                            if (nextProg != null) {
-                                Text(
-                                    text = "${Loc.t("Up Next", lang)}: ${timeFmt.format(Date(nextProg.startUtcMs))} · ${nextProg.title}",
-                                    color = TextMuted,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    } else {
-                        val durMs = progress.durationMs.coerceAtLeast(1L)
-                        val curMs = if (isScrubbing) scrubPosMs else progress.positionMs.coerceIn(0L, durMs)
-                        val sliderFraction = (curMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
+                                if (pState.isLive) {
+                                    PlayerCircleButton(
+                                        icon = Icons.Default.SkipPrevious,
+                                        desc = "Prev",
+                                        sizeDp = if (showRightPanelNow && !isLandscape) 42 else 48,
+                                        onClick = { onZapChannel(-1); controlsNonce++ }
+                                    )
+                                } else {
+                                    PlayerCircleButton(
+                                        icon = Icons.Default.Replay10,
+                                        desc = "-10s",
+                                        sizeDp = 50,
+                                        onClick = { chosenPlayer.seekBy(-10_000L); controlsNonce++ }
+                                    )
+                                }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = formatDurationMs(curMs),
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Slider(
-                                value = sliderFraction,
-                                onValueChange = { frac ->
-                                    isScrubbing = true
-                                    scrubPosMs = (frac * durMs).toLong()
-                                    controlsNonce++
-                                },
-                                onValueChangeFinished = {
-                                    chosenPlayer.exoPlayer.seekTo(scrubPosMs)
-                                    chosenPlayer.pollProgress(force = true)
-                                    isScrubbing = false
-                                    controlsNonce++
-                                },
-                                colors = SliderDefaults.colors(
-                                    thumbColor = RoyalGold,
-                                    activeTrackColor = RoyalGold,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.28f)
-                                ),
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = if (progress.durationMs > 0L) formatDurationMs(progress.durationMs) else "--:--",
-                                color = TextSecondary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
+                                PlayerCircleButton(
+                                    icon = if (pState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    desc = "Play/Pause",
+                                    sizeDp = if (showRightPanelNow && !isLandscape) 54 else 64,
+                                    accent = true,
+                                    onClick = { chosenPlayer.togglePlayPause(); controlsNonce++ }
+                                )
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (pState.isLive) {
-                            TvActionButton(
-                                text = Loc.t("Channels", lang),
-                                icon = Icons.Default.LiveTv,
-                                accentColor = TurqAccent,
-                                onClick = { showChannelDrawer = true }
-                            )
-                            if (currentChannel != null) {
-                                val isFav = currentChannel.uniqueKey in appState.favorites
-                                TvActionButton(
-                                    text = if (isFav) "★" else "☆",
-                                    accentColor = if (isFav) RoyalGold else NavySurface,
-                                    contentColor = if (isFav) NavyDeep else Color.White,
-                                    onClick = { vm.toggleFavorite(currentChannel); controlsNonce++ }
-                                )
-                                val isRec = recordingState.isRecording && recordingState.channelKey == currentChannel.uniqueKey
-                                TvActionButton(
-                                    text = if (isRec) Loc.t("Stop Recording", lang) else Loc.t("Record Now", lang),
-                                    icon = if (isRec) Icons.Default.Stop else Icons.Default.FiberManualRecord,
-                                    accentColor = if (isRec) DangerRed else NavySurface,
-                                    onClick = { vm.toggleRecordChannel(currentChannel); controlsNonce++ }
-                                )
-                                if (currentChannel.hasArchive) {
-                                    TvActionButton(
-                                        text = Loc.t("Catchup Archive", lang),
-                                        icon = Icons.Default.History,
-                                        accentColor = NavySurface,
-                                        onClick = { vm.openCatchupForChannel(currentChannel) }
+                                if (pState.isLive) {
+                                    PlayerCircleButton(
+                                        icon = Icons.Default.SkipNext,
+                                        desc = "Next",
+                                        sizeDp = if (showRightPanelNow && !isLandscape) 42 else 48,
+                                        onClick = { onZapChannel(1); controlsNonce++ }
+                                    )
+                                } else {
+                                    PlayerCircleButton(
+                                        icon = Icons.Default.Forward10,
+                                        desc = "+10s",
+                                        sizeDp = 50,
+                                        onClick = { chosenPlayer.seekBy(10_000L); controlsNonce++ }
                                     )
                                 }
                             }
-                        } else {
-                            TvActionButton(
-                                text = Loc.t("Subtitles", lang),
-                                icon = Icons.Default.Subtitles,
-                                accentColor = TurqAccent,
-                                onClick = { onOpenSubtitles(); controlsNonce++ }
-                            )
-                        }
 
-                        TvActionButton(
-                            text = Loc.t("Audio & Video", lang),
-                            icon = Icons.Default.Tune,
-                            accentColor = NavySurface,
-                            onClick = { showTracksDialog = true; controlsNonce++ }
-                        )
-
-                        val nextAspectLabel = when (pState.resizeMode) {
-                            AspectRatioFrameLayout.RESIZE_MODE_FIT -> Loc.t("Fit", lang)
-                            AspectRatioFrameLayout.RESIZE_MODE_FILL -> Loc.t("Stretch", lang)
-                            else -> Loc.t("Zoom", lang)
-                        }
-                        TvActionButton(
-                            text = nextAspectLabel,
-                            icon = Icons.Default.AspectRatio,
-                            accentColor = NavySurface,
-                            onClick = {
-                                val nextMode = when (pState.resizeMode) {
-                                    AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                                    else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                }
-                                chosenPlayer.setResizeMode(nextMode)
-                                controlsNonce++
-                            }
-                        )
-
-                        TvActionButton(
-                            text = if (appState.sleepTimerRemainingMin > 0) "${appState.sleepTimerRemainingMin}m" else Loc.t("Sleep Timer", lang),
-                            icon = Icons.Default.Bedtime,
-                            accentColor = if (appState.sleepTimerRemainingMin > 0) RoyalGold else NavySurface,
-                            contentColor = if (appState.sleepTimerRemainingMin > 0) NavyDeep else Color.White,
-                            onClick = { showSleepPicker = !showSleepPicker; controlsNonce++ }
-                        )
-
-                        TvActionButton(
-                            text = Loc.t("External Player", lang),
-                            icon = Icons.Default.OpenInNew,
-                            accentColor = NavySurface,
-                            onClick = { vm.openCurrentInExternalPlayer() }
-                        )
-                    }
-
-                    if (showSleepPicker) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            listOf(0, 15, 30, 45, 60, 90, 120).forEach { mins ->
-                                TvActionButton(
-                                    text = if (mins == 0) Loc.t("Off", lang) else "${mins}m",
-                                    accentColor = if (appState.sleepTimerRemainingMin == mins && mins > 0) RoyalGold else NavySurface,
-                                    contentColor = if (appState.sleepTimerRemainingMin == mins && mins > 0) NavyDeep else Color.White,
-                                    onClick = {
-                                        vm.setSleepTimerMinutes(mins)
-                                        showSleepPicker = false
-                                        controlsNonce++
+                            // BOTTOM BAR
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f), Color.Black.copy(alpha = 0.92f))
+                                        )
+                                    )
+                                    .navigationBarsPadding()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (pState.isLive) {
+                                    if (curProg != null) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "${timeFmt.format(Date(curProg.startUtcMs))}–${timeFmt.format(Date(curProg.endUtcMs))}  ·  ${curProg.title}",
+                                                color = TurqBright,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = "${curProg.remainingMinutesAt(checkMs)} ${Loc.t("min left", lang)}",
+                                                color = RoyalGoldLight,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                        LinearProgressIndicator(
+                                            progress = { curProg.progressAt(checkMs) },
+                                            color = RoyalGold,
+                                            trackColor = Color.White.copy(alpha = 0.22f),
+                                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(3.dp))
+                                        )
+                                        if (nextProg != null) {
+                                            Text(
+                                                text = "${Loc.t("Up Next", lang)}: ${timeFmt.format(Date(nextProg.startUtcMs))} · ${nextProg.title}",
+                                                color = TextMuted,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
+                                } else {
+                                    val durMs = progress.durationMs.coerceAtLeast(1L)
+                                    val curMs = if (isScrubbing) scrubPosMs else progress.positionMs.coerceIn(0L, durMs)
+                                    val sliderFraction = (curMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
 
-        // 7. Touch-Friendly Slide-Over Live Channels Drawer
-        if (showChannelDrawer && pState.isLive && activeServer != null) {
-            val drawerChannels = remember(appState.activeServerId, appState.selectedCategoryId, activeServer.liveChannels) {
-                vm.getDisplayedLiveChannels()
-            }
-            val listState = rememberLazyListState()
-            LaunchedEffect(showChannelDrawer) {
-                val idx = currentChannel?.let { c -> drawerChannels.indexOfFirst { it.uniqueKey == c.uniqueKey } } ?: 0
-                if (idx > 0) listState.scrollToItem(idx)
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.45f))
-                    .clickable { showChannelDrawer = false }
-            ) {
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .fillMaxHeight()
-                        .fillMaxWidth(0.75f)
-                        .widthIn(max = 360.dp)
-                        .background(NavyDeep.copy(alpha = 0.96f))
-                        .border(1.dp, NavyBorder)
-                        .clickable(enabled = false) {}
-                        .systemBarsPadding()
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "${Loc.t("Channels", lang)} (${drawerChannels.size})",
-                            color = RoyalGoldLight,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                        IconButton(onClick = { showChannelDrawer = false }) {
-                            Icon(Icons.Default.Close, contentDescription = Loc.t("Close", lang), tint = Color.White)
-                        }
-                    }
-
-                    val visibleCats = activeServer.liveCategories.filter { "${activeServer.profile.id}|${it.id}" !in appState.hiddenCategories }
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        item(key = "dcat_all") {
-                            TvActionButton(
-                                text = Loc.t("All Categories", lang),
-                                accentColor = if (appState.selectedCategoryId == "*") TurqAccent else NavySurface,
-                                onClick = { vm.selectCategory("*") }
-                            )
-                        }
-                        itemsIndexed(visibleCats, key = { idx, c -> "dcat_${idx}_${c.id}" }) { _, cat ->
-                            TvActionButton(
-                                text = cat.name,
-                                accentColor = if (appState.selectedCategoryId == cat.id) TurqAccent else NavySurface,
-                                onClick = { vm.selectCategory(cat.id) }
-                            )
-                        }
-                    }
-
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        itemsIndexed(drawerChannels, key = { idx, ch -> "dch_${idx}_${ch.uniqueKey}" }) { idx, ch ->
-                            val isSel = currentChannel?.uniqueKey == ch.uniqueKey
-                            val chEpg = remember(ch.uniqueKey, appState.epgRevision) {
-                                vm.epgEngine.resolve(activeServer.profile.epgOffsetMinutes, ch)
-                            }
-                            val chNowCheck = System.currentTimeMillis() - chEpg.effectiveOffset(activeServer.profile.epgOffsetMinutes) * 60_000L
-                            val chProg = chEpg.programs.firstOrNull { it.isLiveAt(chNowCheck) }
-                            TvFocusCardStateful(
-                                onClick = {
-                                    vm.playChannel(ch, goFullscreen = true)
-                                    showChannelDrawer = false
-                                },
-                                selected = isSel,
-                                modifier = Modifier.fillMaxWidth()
-                            ) { _ ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Text("${idx + 1}", color = if (isSel) RoyalGold else TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                    if (ch.logoUrl.isNotBlank()) {
-                                        AsyncImage(
-                                            model = ch.logoUrl,
-                                            contentDescription = null,
-                                            contentScale = ContentScale.Fit,
-                                            modifier = Modifier.size(30.dp).clip(RoundedCornerShape(6.dp)).background(NavyDeep)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Text(
+                                            text = formatDurationMs(curMs),
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Slider(
+                                            value = sliderFraction,
+                                            onValueChange = { frac ->
+                                                isScrubbing = true
+                                                scrubPosMs = (frac * durMs).toLong()
+                                                controlsNonce++
+                                            },
+                                            onValueChangeFinished = {
+                                                chosenPlayer.exoPlayer.seekTo(scrubPosMs)
+                                                chosenPlayer.pollProgress(force = true)
+                                                isScrubbing = false
+                                                controlsNonce++
+                                            },
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = RoyalGold,
+                                                activeTrackColor = RoyalGold,
+                                                inactiveTrackColor = Color.White.copy(alpha = 0.28f)
+                                            ),
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = if (progress.durationMs > 0L) formatDurationMs(progress.durationMs) else "--:--",
+                                            color = TextSecondary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
                                         )
                                     }
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(ch.name, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        if (chProg != null) {
-                                            Text(chProg.title, color = TurqBright, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (pState.isLive) {
+                                        TvActionButton(
+                                            text = Loc.t("Channels", lang),
+                                            icon = Icons.Default.LiveTv,
+                                            accentColor = if (showRightChannels) TurqAccent else NavySurface,
+                                            onClick = { showRightChannels = !showRightChannels; controlsNonce++ }
+                                        )
+                                        if (currentChannel != null) {
+                                            val isFav = currentChannel.uniqueKey in appState.favorites
+                                            TvActionButton(
+                                                text = if (isFav) "★" else "☆",
+                                                accentColor = if (isFav) RoyalGold else NavySurface,
+                                                contentColor = if (isFav) NavyDeep else Color.White,
+                                                onClick = { vm.toggleFavorite(currentChannel); controlsNonce++ }
+                                            )
+                                            val isRec = recordingState.isRecording && recordingState.channelKey == currentChannel.uniqueKey
+                                            TvActionButton(
+                                                text = if (isRec) Loc.t("Stop Recording", lang) else Loc.t("Record Now", lang),
+                                                icon = if (isRec) Icons.Default.Stop else Icons.Default.FiberManualRecord,
+                                                accentColor = if (isRec) DangerRed else NavySurface,
+                                                onClick = { vm.toggleRecordChannel(currentChannel); controlsNonce++ }
+                                            )
+                                            if (currentChannel.hasArchive) {
+                                                TvActionButton(
+                                                    text = Loc.t("Catchup Archive", lang),
+                                                    icon = Icons.Default.History,
+                                                    accentColor = NavySurface,
+                                                    onClick = { vm.openCatchupForChannel(currentChannel) }
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        TvActionButton(
+                                            text = Loc.t("Subtitles", lang),
+                                            icon = Icons.Default.Subtitles,
+                                            accentColor = TurqAccent,
+                                            onClick = { onOpenSubtitles(); controlsNonce++ }
+                                        )
+                                    }
+
+                                    TvActionButton(
+                                        text = Loc.t("Audio & Video", lang),
+                                        icon = Icons.Default.Tune,
+                                        accentColor = NavySurface,
+                                        onClick = { showTracksDialog = true; controlsNonce++ }
+                                    )
+
+                                    val nextAspectLabel = when (pState.resizeMode) {
+                                        AspectRatioFrameLayout.RESIZE_MODE_FIT -> Loc.t("Fit", lang)
+                                        AspectRatioFrameLayout.RESIZE_MODE_FILL -> Loc.t("Stretch", lang)
+                                        else -> Loc.t("Zoom", lang)
+                                    }
+                                    TvActionButton(
+                                        text = nextAspectLabel,
+                                        icon = Icons.Default.AspectRatio,
+                                        accentColor = NavySurface,
+                                        onClick = {
+                                            val nextMode = when (pState.resizeMode) {
+                                                AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                                AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                                else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                            }
+                                            chosenPlayer.setResizeMode(nextMode)
+                                            controlsNonce++
+                                        }
+                                    )
+
+                                    TvActionButton(
+                                        text = if (appState.sleepTimerRemainingMin > 0) "${appState.sleepTimerRemainingMin}m" else Loc.t("Sleep Timer", lang),
+                                        icon = Icons.Default.Bedtime,
+                                        accentColor = if (appState.sleepTimerRemainingMin > 0) RoyalGold else NavySurface,
+                                        contentColor = if (appState.sleepTimerRemainingMin > 0) NavyDeep else Color.White,
+                                        onClick = { showSleepPicker = !showSleepPicker; controlsNonce++ }
+                                    )
+
+                                    TvActionButton(
+                                        text = Loc.t("External Player", lang),
+                                        icon = Icons.Default.OpenInNew,
+                                        accentColor = NavySurface,
+                                        onClick = { vm.openCurrentInExternalPlayer() }
+                                    )
+                                }
+
+                                if (showSleepPicker) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        listOf(0, 15, 30, 45, 60, 90, 120).forEach { mins ->
+                                            TvActionButton(
+                                                text = if (mins == 0) Loc.t("Off", lang) else "${mins}m",
+                                                accentColor = if (appState.sleepTimerRemainingMin == mins && mins > 0) RoyalGold else NavySurface,
+                                                contentColor = if (appState.sleepTimerRemainingMin == mins && mins > 0) NavyDeep else Color.White,
+                                                onClick = {
+                                                    vm.setSleepTimerMinutes(mins)
+                                                    showSleepPicker = false
+                                                    controlsNonce++
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // RIGHT PANE (Physical RIGHT side): Instant Quick-Zap Channels List!
+                    if (showRightPanelNow && activeServer != null) {
+                        CompositionLocalProvider(LocalLayoutDirection provides appLayoutDir) {
+                            Column(
+                                modifier = Modifier
+                                    .width(rightPanelWidth)
+                                    .fillMaxHeight()
+                                    .background(NavyDeep.copy(alpha = 0.90f))
+                                    .border(1.dp, RoyalGold.copy(alpha = 0.45f))
+                                    .clickable(enabled = false) {}
+                                    .systemBarsPadding()
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${Loc.t("Channels", lang)} (${quickZapChannels.size})",
+                                        color = RoyalGoldLight,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { showRightChannels = false; controlsNonce++ },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Default.Close, contentDescription = Loc.t("Close", lang), tint = Color.White, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+
+                                // Compact Category Chips right inside Quick-Zap Panel
+                                val visibleCats = activeServer.liveCategories.filter { "${activeServer.profile.id}|${it.id}" !in appState.hiddenCategories }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    item(key = "rcat_all") {
+                                        TvActionButton(
+                                            text = Loc.t("All Categories", lang),
+                                            accentColor = if (appState.selectedCategoryId == "*") TurqAccent else NavySurface,
+                                            onClick = { vm.selectCategory("*"); controlsNonce++ }
+                                        )
+                                    }
+                                    itemsIndexed(appState.customGroups, key = { idx, g -> "rcg_${idx}_${g.id}" }) { _, grp ->
+                                        val cid = "custom:${grp.id}"
+                                        TvActionButton(
+                                            text = "★ ${grp.name}",
+                                            accentColor = if (appState.selectedCategoryId == cid) RoyalGold else NavySurface,
+                                            contentColor = if (appState.selectedCategoryId == cid) NavyDeep else RoyalGoldLight,
+                                            onClick = { vm.selectCategory(cid); controlsNonce++ }
+                                        )
+                                    }
+                                    itemsIndexed(visibleCats, key = { idx, c -> "rcat_${idx}_${c.id}" }) { _, cat ->
+                                        TvActionButton(
+                                            text = cat.name,
+                                            accentColor = if (appState.selectedCategoryId == cat.id) TurqAccent else NavySurface,
+                                            onClick = { vm.selectCategory(cat.id); controlsNonce++ }
+                                        )
+                                    }
+                                }
+
+                                LazyColumn(
+                                    state = rightListState,
+                                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    itemsIndexed(quickZapChannels, key = { idx, ch -> "rch_${idx}_${ch.uniqueKey}" }) { idx, ch ->
+                                        val isSel = currentChannel?.uniqueKey == ch.uniqueKey
+                                        val chEpg = remember(ch.uniqueKey, appState.epgRevision) {
+                                            vm.epgEngine.resolve(activeServer.profile.epgOffsetMinutes, ch)
+                                        }
+                                        val chNowCheck = System.currentTimeMillis() - chEpg.effectiveOffset(activeServer.profile.epgOffsetMinutes) * 60_000L
+                                        val chProg = chEpg.programs.firstOrNull { it.isLiveAt(chNowCheck) }
+                                        TvFocusCardStateful(
+                                            onClick = {
+                                                vm.playChannel(ch, goFullscreen = true)
+                                                controlsNonce++
+                                            },
+                                            selected = isSel,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) { _ ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 8.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                            ) {
+                                                Text(
+                                                    text = "${idx + 1}",
+                                                    color = if (isSel) RoyalGold else TextMuted,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                                if (ch.logoUrl.isNotBlank()) {
+                                                    AsyncImage(
+                                                        model = ch.logoUrl,
+                                                        contentDescription = null,
+                                                        contentScale = ContentScale.Fit,
+                                                        modifier = Modifier
+                                                            .size(26.dp)
+                                                            .clip(RoundedCornerShape(5.dp))
+                                                            .background(NavyDeep)
+                                                    )
+                                                }
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = (if (isSel) "▶ " else "") + ch.name,
+                                                        color = if (isSel) RoyalGoldLight else Color.White,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = if (isSel) FontWeight.ExtraBold else FontWeight.Bold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    if (chProg != null) {
+                                                        Text(
+                                                            text = chProg.title,
+                                                            color = TurqBright,
+                                                            fontSize = 10.sp,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

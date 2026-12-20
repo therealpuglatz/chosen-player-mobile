@@ -951,9 +951,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         onChannelFocused(channel)
     }
 
+    fun stopLivePreview() {
+        playbackJob?.cancel()
+        player.stop()
+        _ui.value = _ui.value.copy(previewingChannelKey = null)
+    }
+
     fun onChannelClickedInLiveList(channel: ChannelItem, isCompactPhone: Boolean) {
         if (isCompactPhone) {
-            playChannel(channel, goFullscreen = true)
+            if (_ui.value.previewingChannelKey == channel.uniqueKey) {
+                setFullscreen(true)
+            } else {
+                playChannel(channel, goFullscreen = true)
+            }
             return
         }
         if (_ui.value.previewingChannelKey == channel.uniqueKey) {
