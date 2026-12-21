@@ -324,3 +324,17 @@ data class UpdateReleaseInfo(
     val apkSizeBytes: Long,
     val hasUpdate: Boolean
 )
+
+@Serializable
+data class ServerRecipe(
+    val serverId: String = "",
+    val resolvedEndpoint: String = "",
+    val seriesUsesVodModule: Boolean = false,
+    val vodVariant: Int = -1,
+    val vodUsesFileLookup: Boolean = false,
+    val epVariant: Int = -1,
+    val epModule: String = "",
+    val epUsesFileLookup: Boolean = false,
+    val consecutiveFailures: Int = 0,
+    val updatedAtMs: Long = 0L
+)

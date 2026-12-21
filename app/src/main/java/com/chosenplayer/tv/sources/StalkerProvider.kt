@@ -54,6 +54,64 @@ class StalkerProvider(
     private var learnedEpModule: String = ""
     private var learnedVodUsesFileLookup: Boolean = false
     private var learnedEpUsesFileLookup: Boolean = false
+    private var preferredSavedEndpoint: String = ""
+    private var consecutiveVodFailures: Int = 0
+    @Volatile var onRecipeChanged: ((ServerRecipe) -> Unit)? = null
+
+    fun applySavedRecipe(recipe: ServerRecipe?) {
+        if (recipe == null) return
+        synchronized(recipeLock) {
+            if (recipe.consecutiveFailures >= 2) return
+            if (recipe.resolvedEndpoint.isNotBlank()) preferredSavedEndpoint = recipe.resolvedEndpoint.trim()
+            seriesUsesVodModule = recipe.seriesUsesVodModule
+            learnedVodVariant = recipe.vodVariant
+            learnedVodUsesFileLookup = recipe.vodUsesFileLookup
+            learnedEpVariant = recipe.epVariant
+            learnedEpModule = recipe.epModule
+            learnedEpUsesFileLookup = recipe.epUsesFileLookup
+            consecutiveVodFailures = recipe.consecutiveFailures
+        }
+    }
+
+    fun exportRecipe(): ServerRecipe = synchronized(recipeLock) {
+        ServerRecipe(
+            serverId = serverId,
+            resolvedEndpoint = endpointUrl,
+            seriesUsesVodModule = seriesUsesVodModule,
+            vodVariant = learnedVodVariant,
+            vodUsesFileLookup = learnedVodUsesFileLookup,
+            epVariant = learnedEpVariant,
+            epModule = learnedEpModule,
+            epUsesFileLookup = learnedEpUsesFileLookup,
+            consecutiveFailures = consecutiveVodFailures,
+            updatedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun notifyRecipeChanged() {
+        val cb = onRecipeChanged ?: return
+        runCatching { cb(exportRecipe()) }
+    }
+
+    private fun recordRecipeSuccess() {
+        synchronized(recipeLock) { consecutiveVodFailures = 0 }
+        notifyRecipeChanged()
+    }
+
+    fun recordRecipeFailureAndSelfHeal() {
+        synchronized(recipeLock) {
+            consecutiveVodFailures++
+            if (consecutiveVodFailures >= 2) {
+                learnedVodVariant = -1
+                learnedEpVariant = -1
+                learnedEpModule = ""
+                learnedVodUsesFileLookup = false
+                learnedEpUsesFileLookup = false
+                consecutiveVodFailures = 0
+            }
+        }
+        notifyRecipeChanged()
+    }
 
     companion object {
         private const val MAG_UA = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 MAG250 stbapp ver: 4 rev: 1812"
@@ -348,7 +406,12 @@ class StalkerProvider(
     override suspend fun connect(onProgress: (String) -> Unit) {
         onProgress("Stalker handshake...")
         val originalRoute = endpointUrl
-        val routes = probeRoutes(originalRoute)
+        val routes = probeRoutes(originalRoute).toMutableList()
+        val savedEp = synchronized(recipeLock) { preferredSavedEndpoint }
+        if (savedEp.isNotBlank()) {
+            routes.removeAll { it.equals(savedEp, ignoreCase = true) }
+            routes.add(0, savedEp)
+        }
         var connectedRoute: String? = null
         var lastErr = "Portal unreachable"
         var bestChannels: List<ChannelItem> = emptyList()
@@ -391,6 +454,8 @@ class StalkerProvider(
                 if (chs.isNotEmpty() || cats.isNotEmpty()) {
                     connectedRoute = route
                     bestChannels = chs
+                    synchronized(recipeLock) { preferredSavedEndpoint = route }
+                    notifyRecipeChanged()
                     break
                 }
                 lastErr = "${URI(route).path}: 0 channels (${lastDiagError.ifBlank { "check MAC" }})"
@@ -1703,11 +1768,13 @@ class StalkerProvider(
     }
 
     suspend fun resolveVodForceFresh(item: VodItem, failedUrl: String = ""): Pair<String, Map<String, String>> {
+        recordRecipeFailureAndSelfHeal()
         refreshSession()
         return resolveVodUrlInternal(item, failedUrl = failedUrl, flipMethod = true)
     }
 
     suspend fun resolveEpisodeForceFresh(episode: EpisodeItem, failedUrl: String = ""): Pair<String, Map<String, String>> {
+        recordRecipeFailureAndSelfHeal()
         refreshSession()
         return resolveEpisodeUrlInternal(episode, failedUrl = failedUrl, flipMethod = true)
     }
@@ -1739,7 +1806,7 @@ class StalkerProvider(
             rememberUnsigned(rawCmd)
             val (u, winVar) = tryCreateLinkScored("vod", rawCmd, "", isEpisode = false, maxVariants = if (isRetry) 2 else 3, fast = true, deadlineMs = deadlineMs)
             if (u.isNotEmpty() && !isSameDeadUrl(u, failedUrl)) {
-                synchronized(recipeLock) { learnedVodVariant = winVar; learnedVodUsesFileLookup = false }
+                synchronized(recipeLock) { learnedVodVariant = winVar; learnedVodUsesFileLookup = false }; recordRecipeSuccess()
                 return u
             }
             return ""
@@ -1779,14 +1846,14 @@ class StalkerProvider(
                         rememberUnsigned(fCmd)
                         val (u, winVar) = tryCreateLinkScored("vod", fCmd, "", isEpisode = false, maxVariants = if (isRetry) 2 else 3, fast = true, deadlineMs = deadlineMs)
                         if (u.isNotEmpty() && !isSameDeadUrl(u, failedUrl)) {
-                            synchronized(recipeLock) { learnedVodVariant = winVar; learnedVodUsesFileLookup = true }
+                            synchronized(recipeLock) { learnedVodVariant = winVar; learnedVodUsesFileLookup = true }; recordRecipeSuccess()
                             return u
                         }
                     }
                     if (fId.isNotEmpty() && System.currentTimeMillis() < deadlineMs) {
                         val (u, winVar) = tryCreateLinkScored("vod", "/media/file_$fId.mpg", "", isEpisode = false, maxVariants = 2, fast = true, deadlineMs = deadlineMs)
                         if (u.isNotEmpty() && !isSameDeadUrl(u, failedUrl)) {
-                            synchronized(recipeLock) { learnedVodVariant = winVar; learnedVodUsesFileLookup = true }
+                            synchronized(recipeLock) { learnedVodVariant = winVar; learnedVodUsesFileLookup = true }; recordRecipeSuccess()
                             return u
                         }
                     }
@@ -1926,6 +1993,7 @@ class StalkerProvider(
                         learnedEpModule = mod
                         learnedEpUsesFileLookup = markAsFileLookup
                     }
+                    recordRecipeSuccess()
                     return u
                 }
             }

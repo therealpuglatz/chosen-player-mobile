@@ -3,7 +3,10 @@ package com.chosenplayer.tv.epg
 import com.chosenplayer.tv.model.*
 import com.chosenplayer.tv.sources.SharedHttp
 import com.chosenplayer.tv.storage.AppStorage
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -38,6 +41,9 @@ class EpgEngine(private val storage: AppStorage) {
     private val providerEpg = ConcurrentHashMap<String, ConcurrentHashMap<String, List<EpgProgram>>>()
     private val loadedSources = ConcurrentHashMap<String, Map<String, XmltvChannelEntry>>()
     private val matchCache = ConcurrentHashMap<String, EpgResolution>()
+    private val autoRegionRequested = ConcurrentHashMap<String, Boolean>()
+    private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile var onEpgUpdated: ((String) -> Unit)? = null
 
     @Volatile private var byExactId: Map<String, XmltvChannelEntry> = emptyMap()
     @Volatile private var byNormalized: Map<String, List<XmltvChannelEntry>> = emptyMap()
@@ -144,7 +150,9 @@ class EpgEngine(private val storage: AppStorage) {
             val cleanId = lowId.substringBefore('.')
             if (cleanId.isNotEmpty()) newExact.putIfAbsent(cleanId, entry)
 
-            val names = if (entry.displayNames.isNotEmpty()) entry.displayNames else listOf(entry.channelId)
+            val names = ArrayList<String>(if (entry.displayNames.isNotEmpty()) entry.displayNames else listOf(entry.channelId)).apply {
+                if (cleanId.length >= 2) add(cleanId.replace('_', ' ').replace('-', ' '))
+            }
             val country = if (entry.countryCode.isNotEmpty() && !entry.countryCode.equals("ALL", ignoreCase = true)) {
                 entry.countryCode.uppercase(Locale.ROOT)
             } else {
@@ -156,9 +164,15 @@ class EpgEngine(private val storage: AppStorage) {
                 val norm = ChannelNormalizer.normalize(dn)
                 if (norm.isEmpty()) continue
                 if (primaryNorm.isEmpty()) primaryNorm = norm
-                newNorm.getOrPut(norm) { ArrayList() }.add(entry)
-                val alias = ChannelNormalizer.getCanonicalAlias(norm, country)
-                if (alias.isNotEmpty()) newAlias.getOrPut(alias) { ArrayList() }.add(entry)
+                for (cand in ChannelNormalizer.getNormalizedCandidates(norm, country)) {
+                    val nb = newNorm.getOrPut(cand) { ArrayList() }
+                    if (!nb.contains(entry)) nb.add(entry)
+                    val alias = ChannelNormalizer.getCanonicalAlias(cand, country)
+                    if (alias.isNotEmpty()) {
+                        val ab = newAlias.getOrPut(alias) { ArrayList() }
+                        if (!ab.contains(entry)) ab.add(entry)
+                    }
+                }
             }
 
             if (primaryNorm.length >= 3) {
@@ -186,7 +200,43 @@ class EpgEngine(private val storage: AppStorage) {
         matchCache[channel.uniqueKey]?.let { return it }
         val res = resolveInternal(serverOffsetMinutes, channel)
         matchCache[channel.uniqueKey] = res
+
+        val cc = channel.countryHint.ifBlank { ChannelNormalizer.detectCountry(channel.name, channel.categoryName, channel.tvgId) }
+        if (cc.isNotEmpty()) {
+            val checkMs = System.currentTimeMillis() - serverOffsetMinutes * 60_000L
+            val needsRegion = res.matchType == "None" ||
+                (res.matchType == "Provider" && ChannelNormalizer.isPlaceholderSchedule(res.programs, checkMs))
+            if (needsRegion) triggerAutoRegionLoad(cc)
+        }
         return res
+    }
+
+    private fun triggerAutoRegionLoad(countryCode: String) {
+        val cc = countryCode.trim().uppercase(Locale.ROOT)
+        if (cc.isEmpty() || autoRegionRequested.putIfAbsent(cc, true) != null) return
+        val matching = sources
+            .filter { it.CountryCode.equals(cc, ignoreCase = true) && it.Url.startsWith("http") && !loadedSources.containsKey(it.Url) }
+            .sortedBy { it.Priority }
+            .take(3)
+        if (matching.isEmpty()) return
+
+        bgScope.launch {
+            var anyLoaded = false
+            for (src in matching) {
+                val data = withTimeoutOrNull(22_000L) {
+                    runCatching { downloadAndParse(src, false) }.getOrNull()
+                }
+                if (!data.isNullOrEmpty()) {
+                    loadedSources[src.Url] = data
+                    anyLoaded = true
+                }
+            }
+            if (anyLoaded) {
+                synchronized(this@EpgEngine) { rebuildIndex() }
+                loadedSourceCount = loadedSources.size
+                onEpgUpdated?.invoke("EPG: $totalIndexedChannels ch ($loadedSourceCount src)")
+            }
+        }
     }
 
     private fun resolveInternal(serverOffsetMinutes: Int, channel: ChannelItem): EpgResolution {
@@ -202,11 +252,15 @@ class EpgEngine(private val storage: AppStorage) {
         }
 
         val provProgs = providerEpg[channel.serverId]?.get(channel.id)
+        var providerFallback: List<EpgProgram>? = null
+        var placeholderFallback: List<EpgProgram>? = null
         if (!provProgs.isNullOrEmpty()) {
             val check = now - serverOffsetMinutes * 60_000L
-            if (provProgs.any { it.isLiveAt(check) }) {
+            val isDummy = ChannelNormalizer.isPlaceholderSchedule(provProgs, check)
+            if (!isDummy && provProgs.any { it.isLiveAt(check) }) {
                 return EpgResolution(provProgs, "Provider", "Provider")
             }
+            if (isDummy) placeholderFallback = provProgs else providerFallback = provProgs
         }
 
         var matched: XmltvChannelEntry? = null
@@ -220,38 +274,46 @@ class EpgEngine(private val storage: AppStorage) {
 
         val normName = ChannelNormalizer.normalize(channel.name)
         val country = channel.countryHint
+        val normCandidates = ChannelNormalizer.getNormalizedCandidates(normName, country)
 
-        if (matched == null && normName.isNotEmpty()) {
-            val alias = ChannelNormalizer.getCanonicalAlias(normName, country)
-            if (alias.isNotEmpty()) {
-                matched = pickBest(byAlias[alias], country)
-                if (matched != null) matchType = "Alias"
+        if (matched == null && normCandidates.isNotEmpty()) {
+            for (cand in normCandidates) {
+                val alias = ChannelNormalizer.getCanonicalAlias(cand, country)
+                if (alias.isNotEmpty()) {
+                    matched = pickBest(byAlias[alias], country)
+                    if (matched != null) { matchType = "Alias"; break }
+                }
             }
         }
 
-        if (matched == null && normName.isNotEmpty()) {
-            matched = pickBest(byNormalized[normName], country)
-            if (matched != null) matchType = "ExactName"
+        if (matched == null && normCandidates.isNotEmpty()) {
+            for (cand in normCandidates) {
+                matched = pickBest(byNormalized[cand], country)
+                if (matched != null) { matchType = "ExactName"; break }
+            }
         }
 
-        if (matched == null && normName.length >= 3 && byToken.isNotEmpty()) {
-            val qNums = ChannelNormalizer.extractNumbersKey(normName)
-            val seen = HashSet<IndexedEntry>()
+        if (matched == null && byToken.isNotEmpty()) {
             var bestScore = 0.78
             var best: IndexedEntry? = null
-            for (tok in normName.split(' ')) {
-                val bucket = byToken[tok] ?: continue
-                for (item in bucket) {
-                    if (!seen.add(item)) continue
-                    if (item.numbersKey != qNums) continue
-                    val score = ChannelNormalizer.computeSimilarity(normName, item.normalizedName, country, item.country)
-                    if (score > bestScore) {
-                        bestScore = score
-                        best = item
-                        if (score >= 0.99) break
+            for (cand in normCandidates) {
+                if (cand.length < 3 || bestScore >= 0.99) continue
+                val qNums = ChannelNormalizer.extractNumbersKey(cand)
+                val seen = HashSet<IndexedEntry>()
+                for (tok in cand.split(' ')) {
+                    val bucket = byToken[tok] ?: continue
+                    for (item in bucket) {
+                        if (!seen.add(item)) continue
+                        if (item.numbersKey != qNums) continue
+                        val score = ChannelNormalizer.computeSimilarity(cand, item.normalizedName, country, item.country)
+                        if (score > bestScore) {
+                            bestScore = score
+                            best = item
+                            if (score >= 0.99) break
+                        }
                     }
+                    if (bestScore >= 0.99) break
                 }
-                if (bestScore >= 0.99) break
             }
             if (best != null) {
                 matched = best.entry
@@ -269,8 +331,9 @@ class EpgEngine(private val storage: AppStorage) {
             )
         }
 
-        if (!provProgs.isNullOrEmpty()) {
-            return EpgResolution(provProgs, "Provider", "Provider")
+        val fallbackProgs = providerFallback ?: placeholderFallback
+        if (!fallbackProgs.isNullOrEmpty()) {
+            return EpgResolution(fallbackProgs, "Provider", "Provider")
         }
         return EpgResolution.EMPTY
     }
@@ -336,7 +399,9 @@ class EpgEngine(private val storage: AppStorage) {
                 val cleanId = lowId.substringBefore('.')
                 if (cleanId.isNotEmpty()) matchingXmltvById.putIfAbsent(cleanId, hit)
 
-                val names = if (entry.displayNames.isNotEmpty()) entry.displayNames else listOf(entry.channelId)
+                val names = ArrayList<String>(if (entry.displayNames.isNotEmpty()) entry.displayNames else listOf(entry.channelId)).apply {
+                if (cleanId.length >= 2) add(cleanId.replace('_', ' ').replace('-', ' '))
+            }
                 val country = if (entry.countryCode.isNotEmpty() && !entry.countryCode.equals("ALL", ignoreCase = true)) {
                     entry.countryCode.uppercase(Locale.ROOT)
                 } else {
@@ -500,6 +565,22 @@ class EpgEngine(private val storage: AppStorage) {
 
     private fun pickBest(list: List<XmltvChannelEntry>?, country: String): XmltvChannelEntry? {
         if (list.isNullOrEmpty()) return null
+        val now = System.currentTimeMillis()
+        if (country.isNotEmpty()) {
+            list.firstOrNull {
+                it.countryCode.equals(country, ignoreCase = true) &&
+                    !ChannelNormalizer.isPlaceholderSchedule(it.programs, now) &&
+                    it.programs.any { p -> p.isLiveAt(now) }
+            }?.let { return it }
+            list.firstOrNull {
+                it.countryCode.equals(country, ignoreCase = true) &&
+                    !ChannelNormalizer.isPlaceholderSchedule(it.programs, now)
+            }?.let { return it }
+        }
+        list.firstOrNull {
+            !ChannelNormalizer.isPlaceholderSchedule(it.programs, now) &&
+                it.programs.any { p -> p.isLiveAt(now) }
+        }?.let { return it }
         if (country.isNotEmpty()) {
             list.firstOrNull { it.countryCode.equals(country, ignoreCase = true) }?.let { return it }
         }

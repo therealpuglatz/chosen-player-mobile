@@ -189,6 +189,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val recorder = StreamRecorder(app, viewModelScope)
 
     private val providers = HashMap<String, SourceProvider>()
+    private val serverRecipes = HashMap<String, ServerRecipe>()
+    private val recipeSaveLock = Any()
     private val _ui = MutableStateFlow(AppUiState())
     val ui: StateFlow<AppUiState> = _ui
 
@@ -230,6 +232,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         recorder.customDirPath = settings.recordingFolderPath
         settings.customXmltvUrls.forEach { epgEngine.addCustomXmltvUrl(it) }
 
+        epgEngine.onEpgUpdated = { status ->
+            viewModelScope.launch {
+                _ui.value = _ui.value.copy(epgStatus = status, epgRevision = _ui.value.epgRevision + 1)
+            }
+        }
+        recorder.onStatusMessage = { msg ->
+            viewModelScope.launch {
+                _ui.value = _ui.value.copy(statusBanner = msg)
+            }
+        }
         player.onLiveHttpErrorFallback = { httpCode ->
             handleLiveHttpErrorFallback(httpCode)
         }
@@ -244,6 +256,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val loadedWatchlist = storage.loadWatchlist()
         val loadedSched = storage.loadScheduledRecordings()
         val loadedRem = storage.loadReminders()
+        synchronized(recipeSaveLock) {
+            serverRecipes.clear()
+            serverRecipes.putAll(storage.loadServerRecipes())
+        }
 
         _ui.value = _ui.value.copy(
             scheduledRecordings = loadedSched,
@@ -559,7 +575,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val provider: SourceProvider = when (p.type) {
-                    SourceType.STALKER -> StalkerProvider(p.id, p.url, SecretStore.unprotect(p.protectedMac))
+                    SourceType.STALKER -> StalkerProvider(p.id, p.url, SecretStore.unprotect(p.protectedMac)).apply {
+                        val savedRec = synchronized(recipeSaveLock) { serverRecipes[p.id] }
+                        applySavedRecipe(savedRec)
+                        onRecipeChanged = { rec ->
+                            synchronized(recipeSaveLock) {
+                                serverRecipes[p.id] = rec
+                                storage.saveServerRecipes(serverRecipes.toMap())
+                            }
+                        }
+                    }
                     SourceType.XTREAM -> XtreamProvider(p.id, p.url, p.username, SecretStore.unprotect(p.protectedPassword))
                     SourceType.M3U -> M3uProvider(p.id, p.url)
                 }
@@ -1022,7 +1047,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         val subtitleText = nowProg?.title ?: channel.categoryName
         playbackJob?.cancel()
-        player.prepareLoading(channel.name, subtitleText, isLive = true)
+        player.prepareLoading(channel.name, subtitleText, isLive = true, liveChannelKey = channel.uniqueKey)
         playbackJob = viewModelScope.launch {
             try {
                 val (url, headers) = prov.resolveLiveUrl(channel)
@@ -1032,7 +1057,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     title = channel.name,
                     subtitle = subtitleText,
                     isLive = true,
-                    customUserAgent = srv?.profile?.customUserAgent ?: ""
+                    customUserAgent = srv?.profile?.customUserAgent ?: "",
+                    liveChannelKey = channel.uniqueKey
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -1129,12 +1155,47 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ==================== CATCHUP ARCHIVE ====================
 
+    private fun findBestOverlappingProviderSlot(provSlots: List<EpgProgram>, target: EpgProgram): EpgProgram? {
+        if (provSlots.isEmpty()) return null
+        val playable = provSlots.filter { it.providerProgramId.isNotBlank() || it.providerCmd.isNotBlank() }
+        if (playable.isEmpty()) return null
+        var best: EpgProgram? = null
+        var bestOverlap = -1L
+        for (slot in playable) {
+            val ovStart = maxOf(slot.startUtcMs, target.startUtcMs)
+            val ovEnd = minOf(slot.endUtcMs, target.endUtcMs)
+            val overlap = ovEnd - ovStart
+            if (overlap > bestOverlap) {
+                bestOverlap = overlap
+                best = slot
+            }
+        }
+        if (best != null && bestOverlap > 0L) return best
+        var minDist = 5_400_000L // 90 min
+        for (slot in playable) {
+            val d = kotlin.math.abs(slot.startUtcMs - target.startUtcMs)
+            if (d < minDist) {
+                minDist = d
+                best = slot
+            }
+        }
+        return best
+    }
+
     fun openCatchupForChannel(channel: ChannelItem) {
         val srv = _ui.value.servers.firstOrNull { it.profile.id == channel.serverId }
         val offset = srv?.profile?.epgOffsetMinutes ?: 0
         val res = epgEngine.resolve(offset, channel)
         val now = System.currentTimeMillis()
-        val xmltvPast = res.programs.filter { it.endUtcMs <= now }.sortedByDescending { it.startUtcMs }
+        val effOffsetMs = res.effectiveOffset(offset) * 60_000L
+        val archiveHorizonMs = (channel.archiveHours.takeIf { it > 0 } ?: 72) * 3_600_000L
+        val xmltvPast = res.programs
+            .filter {
+                !com.chosenplayer.tv.epg.ChannelNormalizer.isPlaceholderProgramTitle(it.title) &&
+                    it.startUtcMs <= (now - effOffsetMs) &&
+                    it.endUtcMs >= (now - effOffsetMs - archiveHorizonMs)
+            }
+            .sortedByDescending { it.startUtcMs }
 
         _ui.value = _ui.value.copy(
             contextMenuChannel = null,
@@ -1148,7 +1209,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (prov != null) {
             viewModelScope.launch {
                 val provPast = runCatching { prov.fetchCatchupPrograms(channel) }.getOrDefault(emptyList())
-                val merged = if (provPast.isNotEmpty()) provPast else xmltvPast
+                val provIsPlaceholder = provPast.isEmpty() ||
+                    com.chosenplayer.tv.epg.ChannelNormalizer.isPlaceholderCatchupList(provPast)
+                val merged = when {
+                    provIsPlaceholder && xmltvPast.isNotEmpty() -> {
+                        // Replace TimeShift placeholders with real XMLTV programs while attaching the overlapping Stalker slot's providerProgramId/providerCmd!
+                        xmltvPast.map { xp ->
+                            val slot = findBestOverlappingProviderSlot(provPast, xp)
+                            if (slot != null) {
+                                xp.copy(
+                                    providerProgramId = slot.providerProgramId.ifBlank { xp.providerProgramId },
+                                    providerCmd = slot.providerCmd.ifBlank { xp.providerCmd }
+                                )
+                            } else xp
+                        }
+                    }
+                    provPast.isNotEmpty() -> provPast
+                    else -> xmltvPast
+                }
                 _ui.value = _ui.value.copy(catchupLoading = false, catchupPrograms = merged)
             }
         } else {
@@ -1207,11 +1285,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startRecordingChannel(channel: ChannelItem) {
         val prov = providers[channel.serverId] ?: return
+        val srv = _ui.value.servers.firstOrNull { it.profile.id == channel.serverId }
+        val customUa = srv?.profile?.customUserAgent ?: ""
         _ui.value = _ui.value.copy(contextMenuChannel = null, statusBanner = "Starting recording: ${channel.name}...")
+
+        // Single-Connection Live Tee: if this channel is already playing in ExoPlayer, tap it directly WITHOUT calling create_link again!
+        if (player.canAttachLiveTap(channel.uniqueKey)) {
+            recorder.startRecording(
+                channelKey = channel.uniqueKey,
+                channelName = channel.name,
+                streamUrl = player.currentUrl,
+                headers = emptyMap(),
+                customUserAgent = customUa,
+                livePlayer = player,
+                urlRefresher = { prov.resolveLiveUrl(channel) }
+            )
+            return
+        }
+
+        // Background / Scheduled recording: resolve fresh link and use Smart Multi-Header/HLS recorder
         viewModelScope.launch {
             try {
                 val (url, headers) = prov.resolveLiveUrl(channel)
-                recorder.startRecording(channel.uniqueKey, channel.name, url, headers)
+                recorder.startRecording(
+                    channelKey = channel.uniqueKey,
+                    channelName = channel.name,
+                    streamUrl = url,
+                    headers = headers,
+                    customUserAgent = customUa,
+                    livePlayer = null,
+                    urlRefresher = { prov.resolveLiveUrl(channel) }
+                )
                 _ui.value = _ui.value.copy(statusBanner = "● Recording: ${channel.name}")
             } catch (e: Throwable) {
                 _ui.value = _ui.value.copy(statusBanner = "Record error: ${e.message}")
@@ -1221,7 +1325,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun stopRecording() {
         recorder.stopRecording()
-        _ui.value = _ui.value.copy(contextMenuChannel = null, statusBanner = "Recording saved")
+        _ui.value = _ui.value.copy(contextMenuChannel = null)
     }
 
     fun playRecording(item: RecordingFileItem) {
@@ -2404,7 +2508,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         title = ch.name,
                         subtitle = ch.categoryName,
                         isLive = true,
-                        customUserAgent = srv?.profile?.customUserAgent ?: ""
+                        customUserAgent = srv?.profile?.customUserAgent ?: "",
+                        liveChannelKey = ch.uniqueKey
                     )
                 }
             } catch (_: Throwable) {

@@ -4296,6 +4296,20 @@ private fun RecordingsWorkspace(
             }
         }
 
+        if (!recState.isRecording && !recState.error.isNullOrBlank()) {
+            Text(
+                text = "⚠ ${recState.channelName}: ${recState.error}",
+                color = Color(0xFFFCA5A5),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(DangerRed.copy(alpha = 0.22f), RoundedCornerShape(10.dp))
+                    .border(1.dp, DangerRed.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                    .padding(12.dp)
+            )
+        }
+
         val schedList = vm.ui.collectAsState().value.scheduledRecordings
         val remList = vm.ui.collectAsState().value.reminders
         if (schedList.isNotEmpty() || remList.isNotEmpty()) {
