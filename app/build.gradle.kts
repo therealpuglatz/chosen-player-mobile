@@ -13,8 +13,8 @@ android {
         applicationId = "com.chosenplayer.mobile"
         minSdk = 24
         targetSdk = 35
-        versionCode = 160
-        versionName = "1.6"
+        versionCode = 170
+        versionName = "1.7"
         vectorDrawables {
             useSupportLibrary = true
         }
@@ -70,7 +70,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
 
-    val media3Version = "1.4.1"
+    val media3Version = "1.5.0"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
     implementation("androidx.media3:media3-exoplayer-dash:$media3Version")
@@ -78,6 +78,8 @@ dependencies {
     implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
     implementation("androidx.media3:media3-common:$media3Version")
+    // Full FFmpeg software audio decoder (AC-3, E-AC-3, DTS, TrueHD, MP2, MP3, FLAC, Opus, AAC) for Xiaomi/POCO & all devices
+    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.5.0+1")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")

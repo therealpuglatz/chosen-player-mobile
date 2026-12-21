@@ -16,6 +16,9 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -27,6 +30,9 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioCapabilities
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
@@ -40,6 +46,7 @@ import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import java.io.File
+import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
@@ -106,6 +113,126 @@ data class PlayerUiState(
     val audioTracks: List<MediaTrackOption> = emptyList(),
     val subtitleTracks: List<MediaTrackOption> = emptyList()
 )
+
+@OptIn(UnstableApi::class)
+private class StereoDownmixAudioProcessor : BaseAudioProcessor() {
+    private var gains: FloatArray = FloatArray(0)
+
+    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        val ch = inputAudioFormat.channelCount
+        val enc = inputAudioFormat.encoding
+        if (ch <= 2 || ch > 8) return AudioProcessor.AudioFormat.NOT_SET
+        if (enc != C.ENCODING_PCM_16BIT && enc != C.ENCODING_PCM_FLOAT) {
+            return AudioProcessor.AudioFormat.NOT_SET
+        }
+        gains = matrixForChannels(ch)
+        return AudioProcessor.AudioFormat(inputAudioFormat.sampleRate, 2, enc)
+    }
+
+    override fun queueInput(inputBuffer: ByteBuffer) {
+        val inFmt = inputAudioFormat
+        val inCh = inFmt.channelCount
+        val enc = inFmt.encoding
+        val pos = inputBuffer.position()
+        val limit = inputBuffer.limit()
+        val bytesPerFrame = inFmt.bytesPerFrame
+        if (bytesPerFrame <= 0 || limit <= pos) {
+            inputBuffer.position(limit)
+            return
+        }
+        val frameCount = (limit - pos) / bytesPerFrame
+        if (frameCount <= 0) {
+            inputBuffer.position(limit)
+            return
+        }
+
+        val outBuf = replaceOutputBuffer(frameCount * outputAudioFormat.bytesPerFrame)
+        val g = gains
+
+        if (enc == C.ENCODING_PCM_16BIT) {
+            for (f in 0 until frameCount) {
+                var left = 0f
+                var right = 0f
+                for (c in 0 until inCh) {
+                    val sample = inputBuffer.short.toFloat()
+                    left += sample * g[c * 2]
+                    right += sample * g[c * 2 + 1]
+                }
+                outBuf.putShort(left.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+                outBuf.putShort(right.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+            }
+        } else if (enc == C.ENCODING_PCM_FLOAT) {
+            for (f in 0 until frameCount) {
+                var left = 0f
+                var right = 0f
+                for (c in 0 until inCh) {
+                    val sample = inputBuffer.float
+                    left += sample * g[c * 2]
+                    right += sample * g[c * 2 + 1]
+                }
+                outBuf.putFloat(left.coerceIn(-1f, 1f))
+                outBuf.putFloat(right.coerceIn(-1f, 1f))
+            }
+        }
+
+        inputBuffer.position(pos + frameCount * bytesPerFrame)
+        outBuf.flip()
+    }
+
+    private fun matrixForChannels(ch: Int): FloatArray = when (ch) {
+        // 3ch: FL, FR, FC
+        3 -> floatArrayOf(
+            0.60f, 0.00f,
+            0.00f, 0.60f,
+            0.50f, 0.50f
+        )
+        // 4ch: FL, FR, BL, BR
+        4 -> floatArrayOf(
+            0.55f, 0.00f,
+            0.00f, 0.55f,
+            0.40f, 0.00f,
+            0.00f, 0.40f
+        )
+        // 5ch: FL, FR, FC, BL, BR
+        5 -> floatArrayOf(
+            0.45f, 0.00f,
+            0.00f, 0.45f,
+            0.45f, 0.45f,
+            0.30f, 0.00f,
+            0.00f, 0.30f
+        )
+        // 6ch (5.1): FL, FR, FC, LFE, BL, BR — dialogue-clear center channel
+        6 -> floatArrayOf(
+            0.42f, 0.00f,
+            0.00f, 0.42f,
+            0.48f, 0.48f,
+            0.15f, 0.15f,
+            0.28f, 0.00f,
+            0.00f, 0.28f
+        )
+        // 7ch (6.1): FL, FR, FC, LFE, BC, SL, SR
+        7 -> floatArrayOf(
+            0.38f, 0.00f,
+            0.00f, 0.38f,
+            0.45f, 0.45f,
+            0.12f, 0.12f,
+            0.22f, 0.22f,
+            0.25f, 0.00f,
+            0.00f, 0.25f
+        )
+        // 8ch (7.1): FL, FR, FC, LFE, BL, BR, SL, SR
+        else -> floatArrayOf(
+            0.36f, 0.00f,
+            0.00f, 0.36f,
+            0.44f, 0.44f,
+            0.12f, 0.12f,
+            0.22f, 0.00f,
+            0.00f, 0.22f,
+            0.22f, 0.00f,
+            0.00f, 0.22f
+        )
+    }
+}
 
 @OptIn(UnstableApi::class)
 class ChosenExoPlayer(private val context: Context) {
@@ -286,14 +413,40 @@ class ChosenExoPlayer(private val context: Context) {
                 DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
         )
 
-    private val renderersFactory = DefaultRenderersFactory(context)
-        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+    private val renderersFactory = object : DefaultRenderersFactory(context) {
+        @Suppress("DEPRECATION")
+        override fun buildAudioSink(
+            context: Context,
+            enableFloatOutput: Boolean,
+            enableAudioTrackPlaybackParams: Boolean
+        ): AudioSink {
+            // Force decoded PCM output (disable buggy OEM AC-3/E-AC-3/Dolby passthrough HAL on Xiaomi/POCO)
+            // and cleanly downmix 5.1/7.1 surround tracks to stereo PCM for phone/tablet speakers & headphones.
+            return DefaultAudioSink.Builder(context)
+                .setAudioCapabilities(AudioCapabilities.DEFAULT_AUDIO_CAPABILITIES)
+                .setEnableFloatOutput(false)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioProcessors(arrayOf<AudioProcessor>(StereoDownmixAudioProcessor()))
+                .build()
+        }
+    }
+        // Prefer FFmpeg software audio decoder (AC-3/E-AC-3/DTS/TrueHD/MP2/AAC); video remains 100% hardware MediaCodec.
+        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
         .setEnableDecoderFallback(true)
 
     private val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
         .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(2))
 
-    private val trackSelector = DefaultTrackSelector(context)
+    private val trackSelector = DefaultTrackSelector(context).apply {
+        val disabledOffload = TrackSelectionParameters.AudioOffloadPreferences.Builder()
+            .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
+            .build()
+        parameters = buildUponParameters()
+            .setMaxAudioChannelCount(8)
+            .setExceedAudioConstraintsIfNecessary(true)
+            .setAudioOffloadPreferences(disabledOffload)
+            .build()
+    }
 
     private val audioAttrs = AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
@@ -443,16 +596,14 @@ class ChosenExoPlayer(private val context: Context) {
             C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
         }
 
-        // Tunneling & Audio Passthrough/Offload via DefaultTrackSelector
-        val offloadPrefs = if (settings.enableAudioPassthrough) {
-            androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences.Builder()
-                .setAudioOffloadMode(androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED)
-                .build()
-        } else {
-            androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences.DEFAULT
-        }
+        // Always disable Audio Offload on phones/tablets (Xiaomi/POCO MIUI/HyperOS offload HAL mutes AC-3/E-AC-3 VOD)
+        val offloadPrefs = TrackSelectionParameters.AudioOffloadPreferences.Builder()
+            .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
+            .build()
         val builder = trackSelector.buildUponParameters()
         builder.setTunnelingEnabled(settings.enableTunneling)
+        builder.setMaxAudioChannelCount(8)
+        builder.setExceedAudioConstraintsIfNecessary(true)
         builder.setAudioOffloadPreferences(offloadPrefs)
         trackSelector.parameters = builder.build()
     }
@@ -696,6 +847,7 @@ class ChosenExoPlayer(private val context: Context) {
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         exoPlayer.setMediaItem(itemBuilder.build(), startPositionMs)
+        exoPlayer.volume = 1.0f
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
         if (url.startsWith("http", ignoreCase = true)) {
@@ -803,7 +955,12 @@ class ChosenExoPlayer(private val context: Context) {
                     if (!fmt.label.isNullOrBlank()) append(fmt.label)
                     else if (!fmt.language.isNullOrBlank()) append(fmt.language!!.uppercase(Locale.ROOT))
                     else append("Track ${tIdx + 1}")
-                    if (fmt.channelCount > 0) append(" (${fmt.channelCount}ch)")
+                    val codec = (fmt.sampleMimeType ?: "").substringAfter('/').uppercase(Locale.ROOT)
+                    if (fmt.channelCount > 0 && codec.isNotEmpty() && group.type == C.TRACK_TYPE_AUDIO) {
+                        append(" (${fmt.channelCount}ch · $codec)")
+                    } else if (fmt.channelCount > 0) {
+                        append(" (${fmt.channelCount}ch)")
+                    }
                 }
                 val opt = MediaTrackOption(gIdx, tIdx, label, selected)
                 when (group.type) {

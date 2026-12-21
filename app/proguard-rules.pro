@@ -1,2 +1,3 @@
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
 -keep class com.chosenplayer.tv.model.** { *; }
+-keep class androidx.media3.decoder.ffmpeg.** { *; }
