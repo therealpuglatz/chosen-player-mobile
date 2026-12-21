@@ -13,8 +13,8 @@ android {
         applicationId = "com.chosenplayer.mobile"
         minSdk = 24
         targetSdk = 35
-        versionCode = 110
-        versionName = "1.1"
+        versionCode = 130
+        versionName = "1.3"
         vectorDrawables {
             useSupportLibrary = true
         }

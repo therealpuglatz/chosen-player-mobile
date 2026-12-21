@@ -351,7 +351,8 @@ fun FullscreenControlsOverlay(
                     TvActionButton(
                         text = Loc.t("External Player", lang),
                         icon = Icons.Default.OpenInNew,
-                        accentColor = TurqAccent,
+                        accentColor = NavySurface,
+                        contentColor = RoyalGoldLight,
                         onClick = { vm.openCurrentInExternalPlayer() }
                     )
                     TvActionButton(

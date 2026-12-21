@@ -116,6 +116,7 @@ fun ChosenPlayerAppRoot(
                     )
                     MainSection.EPG_GRID -> EpgGridWorkspace(vm = vm, state = state)
                     MainSection.LIVE_SPORTS -> LiveSportsWorkspace(vm = vm, state = state)
+                    MainSection.ARCHIVE -> ArchiveWorkspace(vm = vm, state = state, recState = recState)
                     MainSection.VOD -> VodWorkspace(vm = vm, state = state)
                     MainSection.SERIES -> SeriesWorkspace(vm = vm, state = state)
                     MainSection.RADIO -> RadioWorkspace(vm = vm, state = state)
@@ -302,8 +303,10 @@ fun ChosenPlayerAppRoot(
     if (showMoreMenu) {
         val activeSrv = state.servers.firstOrNull { it.profile.id == state.activeServerId && it.connected }
             ?: state.servers.firstOrNull { it.connected }
+        val mobileArchiveCount = activeSrv?.liveChannels?.count { it.hasArchive && it.uniqueKey !in state.hiddenChannels } ?: 0
         MobileMoreSectionsDialog(
             state = state,
+            archiveCount = mobileArchiveCount,
             radioCount = activeSrv?.radioChannels?.size ?: 0,
             recordingsCount = recFiles.size,
             isRecording = recState.isRecording,
@@ -656,6 +659,15 @@ private fun NavigationSidebar(
             collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.LIVE_SPORTS) }
         )
+        val archiveCount = activeSrv?.liveChannels?.count { it.hasArchive && it.uniqueKey !in state.hiddenChannels } ?: 0
+        TvNavRailButton(
+            label = Loc.t("Archive", lang),
+            icon = Icons.Default.Replay,
+            selected = state.section == MainSection.ARCHIVE,
+            badge = if (archiveCount > 0) archiveCount.toString() else null,
+            collapsed = isCollapsed,
+            onClick = { onSelectSection(MainSection.ARCHIVE) }
+        )
         TvNavRailButton(
             label = Loc.t("VOD", lang),
             icon = Icons.Default.Movie,
@@ -890,6 +902,7 @@ private fun MobileBottomNavBar(
 @Composable
 private fun MobileMoreSectionsDialog(
     state: AppUiState,
+    archiveCount: Int,
     radioCount: Int,
     recordingsCount: Int,
     isRecording: Boolean,
@@ -934,6 +947,7 @@ private fun MobileMoreSectionsDialog(
             TvNavRailButton(Loc.t("Search", lang), Icons.Default.Search, state.section == MainSection.SEARCH) { onSelectSection(MainSection.SEARCH) }
             TvNavRailButton(Loc.t("EPG Guide", lang), Icons.Default.CalendarMonth, state.section == MainSection.EPG_GRID) { onSelectSection(MainSection.EPG_GRID) }
             TvNavRailButton(Loc.t("Live Sports", lang), Icons.Default.SportsSoccer, state.section == MainSection.LIVE_SPORTS) { onSelectSection(MainSection.LIVE_SPORTS) }
+            TvNavRailButton(Loc.t("Archive", lang), Icons.Default.Replay, state.section == MainSection.ARCHIVE, badge = archiveCount.takeIf { it > 0 }?.toString()) { onSelectSection(MainSection.ARCHIVE) }
             TvNavRailButton(Loc.t("Radio", lang), Icons.Default.Radio, state.section == MainSection.RADIO, badge = radioCount.takeIf { it > 0 }?.toString()) { onSelectSection(MainSection.RADIO) }
             TvNavRailButton(Loc.t("Favorites", lang), Icons.Default.Star, state.section == MainSection.FAVORITES, badge = state.favorites.size.takeIf { it > 0 }?.toString()) { onSelectSection(MainSection.FAVORITES) }
             TvNavRailButton(Loc.t("History", lang), Icons.Default.History, state.section == MainSection.HISTORY, badge = state.recentChannelKeys.size.takeIf { it > 0 }?.toString()) { onSelectSection(MainSection.HISTORY) }
@@ -3000,6 +3014,243 @@ private fun LiveSportsWorkspace(vm: AppViewModel, state: AppUiState) {
                             }
                             Icon(Icons.Default.PlayArrow, contentDescription = null, tint = RoyalGold)
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ==================== 2B. ARCHIVE (CATCHUP-ENABLED CHANNELS) WORKSPACE (Mobile & Tablet v1.3) ====================
+
+@Composable
+private fun ArchiveWorkspace(vm: AppViewModel, state: AppUiState, recState: ActiveRecordingState) {
+    val lang = state.language
+    val isPhone = LocalConfiguration.current.screenWidthDp < 600
+    val connectedServers = state.servers.filter { it.connected }
+    val activeServer = connectedServers.firstOrNull { it.profile.id == state.activeServerId }
+        ?: connectedServers.firstOrNull()
+    if (activeServer == null) {
+        EmptyStatePrompt(Loc.t("Connect a server first", lang), Loc.t("Servers", lang)) { vm.setSection(MainSection.SERVERS) }
+        return
+    }
+
+    val allArchiveForServer = remember(activeServer.profile.id, activeServer.liveChannels, state.hiddenChannels) {
+        activeServer.liveChannels.filter { it.hasArchive && it.uniqueKey !in state.hiddenChannels }
+    }
+    val archiveCategoryIds = remember(allArchiveForServer) {
+        allArchiveForServer.flatMap { ch ->
+            if (ch.categoryIds.isNotEmpty()) ch.categoryIds else listOf(ch.categoryId)
+        }.filter { it.isNotBlank() }.toSet()
+    }
+    val archiveCategories = remember(activeServer.liveCategories, archiveCategoryIds) {
+        activeServer.liveCategories.filter { it.id in archiveCategoryIds }
+    }
+    val channels = remember(
+        state.activeServerId,
+        state.archiveCategoryId,
+        state.archiveSearchQuery,
+        activeServer.liveChannels,
+        state.hiddenChannels
+    ) {
+        vm.getArchiveChannels()
+    }
+    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (connectedServers.size > 1) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                itemsIndexed(connectedServers, key = { idx, s -> "arcsrv_${idx}_${s.profile.id}" }) { _, srv ->
+                    TvActionButton(
+                        text = srv.profile.name,
+                        accentColor = if (srv.profile.id == activeServer.profile.id) TurqAccent else NavySurface,
+                        onClick = { vm.selectActiveServer(srv.profile.id) }
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = state.archiveSearchQuery,
+                onValueChange = { vm.setArchiveSearch(it) },
+                placeholder = { Text(Loc.t("Search archive channels...", lang), color = TextMuted, fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Default.Replay, contentDescription = null, tint = TurqBright) },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = RoyalGold,
+                    unfocusedBorderColor = NavyBorder,
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = TextPrimary
+                ),
+                modifier = Modifier.weight(1f).height(50.dp)
+            )
+            if (state.archiveSearchQuery.isNotEmpty()) {
+                TvActionButton(
+                    text = if (isPhone) "" else Loc.t("Clear", lang),
+                    icon = Icons.Default.Close,
+                    accentColor = NavySurface,
+                    onClick = { vm.setArchiveSearch("") }
+                )
+            }
+        }
+
+        if (archiveCategories.isNotEmpty()) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                item(key = "arc_cat_all") {
+                    TvActionButton(
+                        text = "${Loc.t("All Categories", lang)} (${allArchiveForServer.size})",
+                        accentColor = if (state.archiveCategoryId == "*") TurqAccent else NavySurface,
+                        onClick = { vm.selectArchiveCategory("*") }
+                    )
+                }
+                itemsIndexed(archiveCategories, key = { idx, c -> "arc_cat_${idx}_${c.id}" }) { _, cat ->
+                    TvActionButton(
+                        text = cat.name,
+                        accentColor = if (state.archiveCategoryId == cat.id) TurqAccent else NavySurface,
+                        onClick = { vm.selectArchiveCategory(cat.id) }
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "↺ ${channels.size} ${Loc.t("Archive Channels", lang)}",
+                color = TurqBright,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            if (!isPhone) {
+                Text(
+                    text = Loc.t("Tap a channel to browse past programs", lang),
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (channels.isEmpty()) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text(Loc.t("No archive channels on this server", lang), color = TextMuted, fontSize = 15.sp)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+                contentPadding = PaddingValues(bottom = 14.dp)
+            ) {
+                itemsIndexed(channels, key = { idx, ch -> "arc_${idx}_${ch.uniqueKey}" }) { idx, ch ->
+                    val isFav = ch.uniqueKey in state.favorites
+                    val isRec = recState.isRecording && recState.channelKey == ch.uniqueKey
+                    val epg = remember(ch.uniqueKey, state.epgRevision) {
+                        vm.epgEngine.resolve(activeServer.profile.epgOffsetMinutes, ch)
+                    }
+                    val nowCheck = System.currentTimeMillis() - epg.effectiveOffset(activeServer.profile.epgOffsetMinutes) * 60_000L
+                    val nowProg = epg.programs.firstOrNull { it.isLiveAt(nowCheck) }
+                    val durBadge = if (ch.archiveHours >= 24) "${ch.archiveHours / 24}d" else "${ch.archiveHours}h"
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TvFocusCardStateful(
+                            onClick = { vm.openCatchupForChannel(ch) },
+                            onLongClick = { vm.openChannelContextMenu(ch) },
+                            modifier = Modifier.weight(1f)
+                        ) { focused ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = if (isPhone) 8.dp else 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (!isPhone) {
+                                    Text(
+                                        text = "${idx + 1}",
+                                        color = TextMuted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.width(26.dp)
+                                    )
+                                }
+                                if (ch.logoUrl.isNotBlank()) {
+                                    AsyncImage(
+                                        model = ch.logoUrl,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.size(32.dp).clip(RoundedCornerShape(6.dp)).background(NavyDeep)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        TvMarqueeText(
+                                            text = ch.name,
+                                            isFocused = focused,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        Text(
+                                            text = "↺ $durBadge",
+                                            color = NavyDeep,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Black,
+                                            modifier = Modifier
+                                                .background(TurqBright, RoundedCornerShape(5.dp))
+                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                        if (isRec) Text("● REC", color = DangerRed, fontSize = 10.sp, fontWeight = FontWeight.Black)
+                                        if (isFav) Text("★", color = RoyalGold, fontSize = 12.sp)
+                                    }
+                                    if (nowProg != null) {
+                                        Text(
+                                            text = "${timeFmt.format(Date(nowProg.startUtcMs))} · ${nowProg.title}",
+                                            color = RoyalGoldLight,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    } else if (ch.categoryName.isNotBlank()) {
+                                        Text(
+                                            text = ch.categoryName,
+                                            color = TextMuted,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { vm.openChannelContextMenu(ch) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = Loc.t("Options", lang), tint = TextMuted)
+                                }
+                            }
+                        }
+
+                        TvActionButton(
+                            text = if (isPhone) "" else Loc.t("Watch Live", lang),
+                            icon = Icons.Default.PlayArrow,
+                            accentColor = NavySurface,
+                            onClick = { vm.playChannel(ch, goFullscreen = true) }
+                        )
                     }
                 }
             }
